@@ -799,6 +799,10 @@ struct ggml_backend_sched_expert_pool {
     uint64_t n_misses = 0;
     bool report_stats = false;
     uint64_t n_reports = 0;
+    // host-side update cost (read-back + slot copies + table upload), the serialization
+    // the decode pipeline pays per ubatch; drives the async-upload decision for v2
+    uint64_t us_update = 0;
+    uint64_t step = 0;
 
     // at most one update per graph execution: the remap GET_ROWS and the pooled
     // MUL_MAT_ID can both anchor the same pool within one compute, and a second update
@@ -2065,6 +2069,9 @@ static void ggml_backend_sched_update_expert_pool(
         }
     }
 
+    const int64_t t_update_start = ggml_time_us();
+    ep.step++;
+
     int32_t * table = (int32_t *) ep.table->data;
 
     // stamps assigned during this update, used to guarantee that eviction never picks a slot
@@ -2131,11 +2138,16 @@ static void ggml_backend_sched_update_expert_pool(
     // keeps the update -> upload -> remap order under the pool's own control
     ggml_backend_tensor_set(ep.table_dev, ep.table->data, 0, ggml_nbytes(ep.table));
 
+    ep.us_update += (uint64_t) (ggml_time_us() - t_update_start);
+
     if (ep.report_stats && ep.n_hits + ep.n_misses > 0 && (ep.n_hits + ep.n_misses) / 512 >= ep.n_reports) {
         ep.n_reports++;
-        GGML_LOG_INFO("%s: '%s' hit rate %.1f%% (%llu hits / %llu misses), %d of %d slots free\n",
+        GGML_LOG_INFO("%s: '%s' hit rate %.1f%% (%llu hits / %llu misses), update %.2f ms over %llu steps (%.3f ms/step), %d of %d slots free\n",
                 __func__, ep.w->name, 100.0 * ep.n_hits / (ep.n_hits + ep.n_misses),
-                (unsigned long long) ep.n_hits, (unsigned long long) ep.n_misses, ep.n_free, ep.n_slots);
+                (unsigned long long) ep.n_hits, (unsigned long long) ep.n_misses,
+                (double) ep.us_update / 1000.0, (unsigned long long) ep.step,
+                ep.step ? (double) ep.us_update / 1000.0 / (double) ep.step : 0.0,
+                ep.n_free, ep.n_slots);
     }
 }
 
